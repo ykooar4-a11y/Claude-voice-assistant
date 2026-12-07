@@ -33,6 +33,32 @@ class Prefs(ctx: Context) {
         get() = p.getBoolean("pause_other", true)
         set(v) = p.edit().putBoolean("pause_other", v).apply()
 
+    var bigWakeModel: Boolean
+        get() = p.getBoolean("big_wake", true)
+        set(v) = p.edit().putBoolean("big_wake", v).apply()
+
+    var debugWake: Boolean
+        get() = p.getBoolean("debug_wake", false)
+        set(v) = p.edit().putBoolean("debug_wake", v).apply()
+
+    /** Language Google speech recognition listens for (BCP-47, e.g. en-US, en-GB). */
+    var speechLanguage: String
+        get() = p.getString("speech_lang", "en-US") ?: "en-US"
+        set(v) = p.edit().putString("speech_lang", v).apply()
+
+    var noiseReduction: Boolean
+        get() = p.getBoolean("noise_reduction", true)
+        set(v) = p.edit().putBoolean("noise_reduction", v).apply()
+
+    /** What happens to music when you say "Hey Claude": pause, duck (lower) or off. */
+    var focusMode: String
+        get() = p.getString("focus_mode", "pause") ?: "pause"
+        set(v) = p.edit().putString("focus_mode", v).apply()
+
+    var localCommands: Boolean
+        get() = p.getBoolean("local_cmds", true)
+        set(v) = p.edit().putBoolean("local_cmds", v).apply()
+
     var readTyped: Boolean
         get() = p.getBoolean("read_typed", false)
         set(v) = p.edit().putBoolean("read_typed", v).apply()

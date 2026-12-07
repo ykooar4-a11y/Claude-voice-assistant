@@ -42,11 +42,11 @@ Current local date and time: $now."""
         return arr
     }
 
-    private fun call(msgs: JSONArray, chat: Boolean): JSONObject {
+    private fun call(msgs: JSONArray, chat: Boolean, sys: String, retry: Boolean = true): JSONObject {
         val body = JSONObject()
             .put("model", prefs.model)
             .put("max_tokens", if (chat) 2000 else 800)
-            .put("system", system(chat))
+            .put("system", sys)
             .put("messages", msgs)
             .put("tools", toolsJson())
         val conn = URL("https://api.anthropic.com/v1/messages").openConnection() as HttpURLConnection
@@ -63,10 +63,14 @@ Current local date and time: $now."""
             val stream = if (code in 200..299) conn.inputStream else conn.errorStream
             val txt = stream?.bufferedReader()?.use { it.readText() } ?: ""
             if (code !in 200..299) {
+                if (code == 400 && retry && txt.contains("thinking")) {
+                    // safety net: drop all thinking blocks and try once more
+                    return call(stripThinking(msgs), chat, sys, retry = false)
+                }
                 if (code == 400 && webOk && txt.contains("web_search")) {
                     webOk = false
                     log("Web search isn't available on this account; carrying on without it.")
-                    return call(msgs, chat)
+                    return call(msgs, chat, sys)
                 }
                 val msg = runCatching { JSONObject(txt).getJSONObject("error").getString("message") }
                     .getOrDefault(txt.take(200))
@@ -84,13 +88,14 @@ Current local date and time: $now."""
         val history = JSONArray()
         for (t in turns.takeLast(10)) for (i in 0 until t.length()) history.put(t.get(i))
         val newMsgs = JSONArray().put(JSONObject().put("role", "user").put("content", text))
+        val sys = system(chat)  // fixed for the whole request: thinking blocks are tied to it
 
         var resp = JSONObject()
         for (step in 0 until 8) {
             val msgs = JSONArray()
             for (i in 0 until history.length()) msgs.put(history.get(i))
             for (i in 0 until newMsgs.length()) msgs.put(newMsgs.get(i))
-            resp = call(msgs, chat)
+            resp = call(msgs, chat, sys)
             val content = resp.getJSONArray("content")
             newMsgs.put(JSONObject().put("role", "assistant").put("content", content))
             val stop = resp.optString("stop_reason")
@@ -123,10 +128,33 @@ Current local date and time: $now."""
             val b = content.getJSONObject(i)
             if (b.optString("type") == "text") sb.append(b.optString("text"))
         }
-        turns.add(newMsgs)
+        turns.add(stripThinking(newMsgs))
         last = System.currentTimeMillis()
         val out = if (chat) cleanForDisplay(sb.toString()) else cleanForSpeech(sb.toString())
         return out.ifBlank { "Done." }
+    }
+
+    /** Thinking blocks are only valid with the exact system prompt they were made under
+     *  (ours includes the time), so don't replay them in later turns. */
+    private fun stripThinking(msgs: JSONArray): JSONArray {
+        val out = JSONArray()
+        for (i in 0 until msgs.length()) {
+            val m = msgs.getJSONObject(i)
+            val c = m.opt("content")
+            if (m.optString("role") == "assistant" && c is JSONArray) {
+                val kept = JSONArray()
+                for (j in 0 until c.length()) {
+                    val b = c.optJSONObject(j) ?: continue
+                    val t = b.optString("type")
+                    if (t != "thinking" && t != "redacted_thinking") kept.put(b)
+                }
+                if (kept.length() == 0) kept.put(JSONObject().put("type", "text").put("text", "(no reply)"))
+                out.put(JSONObject().put("role", "assistant").put("content", kept))
+            } else {
+                out.put(m)
+            }
+        }
+        return out
     }
 
     private fun cleanForDisplay(s: String): String = s

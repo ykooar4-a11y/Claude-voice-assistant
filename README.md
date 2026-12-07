@@ -57,3 +57,23 @@ offline recogniser, which is rougher (Claude is told to work out what you meant 
   Turn off "Pause while other apps use the mic" in ⚙ Settings.
 - **Voices**: ⚙ → Voice lists every English voice on your phone, with a preview. Install more under
   Android Settings → Text-to-speech → Speech Services by Google → Install voice data.
+
+## Works offline (built-in commands)
+These are handled right on the device, so they work **without internet** and **don't use any API credit**
+(even when you're online): timers, alarms and reminders, play/pause/skip, volume, opening apps,
+Google/YouTube searches, and the time and date, the flashlight, and "play X" in your music app. Everything else goes to Claude when you're online.
+With no internet, Claude Voice tells you it's offline and sticks to these.
+Turn it off in Settings ("Do simple commands on ...") if you'd rather Claude handled everything.
+
+## Wake word troubleshooting
+- Settings → **High-accuracy wake word** (on by default) uses a bigger offline model that copes much better
+  with accents and background noise. It's a one-time 130 MB download (use Wi-Fi).
+- Settings → **Show what the wake-word listener hears** prints "👂 heard: ..." in the chat, so you can see
+  whether it's hearing "hey claude" or something else.
+- Settings → **Speech language** must match the language you speak your requests in.
+
+## Music and noise
+- When you say "Hey Claude", music pauses while I listen and comes back (lowered) while I answer.
+  Settings → "When you say Hey Claude while music is playing" lets you choose pause / turn down / leave it.
+- **Noise reduction** (on by default) uses the phone's call-quality echo and noise cancelling so I can hear
+  you over music playing from the phone and background noise. If music sounds odd on your phone, turn it off.

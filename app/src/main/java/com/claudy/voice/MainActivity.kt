@@ -346,6 +346,26 @@ class MainActivity : Activity(), AssistantService.Listener {
             AssistantService.instance?.preview(voiceIds[voiceSpin.selectedItemPosition], 0.5f + rate.progress / 100f)
         }, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { topMargin = dp(6) })
 
+        label("Speech language")
+        val langs = listOf("en-US", "en-GB", "en-AU", "en-IN", "en-CA", "es-419")
+        val langSpin = Spinner(this).apply {
+            adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item,
+                listOf("English (US)", "English (UK)", "English (Australia)", "English (India)",
+                    "English (Canada)", "Español (Latinoamérica)"))
+            setSelection(langs.indexOf(prefs.speechLanguage).coerceAtLeast(0))
+        }
+        box.addView(langSpin)
+        label("The language you speak your requests in. (The wake word is always \"Hey Claude\".)", small = true)
+
+        label("When you say \"Hey Claude\" while music is playing")
+        val focusModes = listOf("pause", "duck", "off")
+        val focusSpin = Spinner(this).apply {
+            adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item,
+                listOf("Pause it while I listen", "Turn it down while I listen", "Leave it alone"))
+            setSelection(focusModes.indexOf(prefs.focusMode).coerceAtLeast(0))
+        }
+        box.addView(focusSpin)
+
         label("Brain")
         val models = listOf("claude-haiku-5-5", "claude-sonnet-5-5", "claude-opus-5-5")
         val modelSpin = Spinner(this).apply {
@@ -368,6 +388,10 @@ class MainActivity : Activity(), AssistantService.Listener {
             text = t; isChecked = v; setTextColor(FG); setPadding(0, dp(10), 0, 0)
         }.also { box.addView(it) }
         val web = toggle("Search the web (weather, news, scores)", prefs.webSearch)
+        val noise = toggle("Noise reduction (hear me over music and background noise)", prefs.noiseReduction)
+        val bigWake = toggle("High-accuracy wake word (one-time 130 MB download, a bit more battery)", prefs.bigWakeModel)
+        val debug = toggle("Show what the wake-word listener hears (for troubleshooting)", prefs.debugWake)
+        val local = toggle("Do simple commands on the phone (free, works offline)", prefs.localCommands)
         val pause = toggle("Pause while other apps use the mic", prefs.pauseForOtherApps)
         val offline = toggle("Offline speech recognition (more private, less accurate)", prefs.offlineCommands)
 
@@ -388,6 +412,18 @@ class MainActivity : Activity(), AssistantService.Listener {
                 prefs.musicApp = apps[musicSpin.selectedItemPosition]
                 prefs.webSearch = web.isChecked
                 prefs.pauseForOtherApps = pause.isChecked
+                prefs.localCommands = local.isChecked
+                prefs.debugWake = debug.isChecked
+                prefs.focusMode = focusModes[focusSpin.selectedItemPosition]
+                val noiseChanged = prefs.noiseReduction != noise.isChecked
+                prefs.noiseReduction = noise.isChecked
+                prefs.speechLanguage = langs[langSpin.selectedItemPosition]
+                if (bigWake.isChecked != prefs.bigWakeModel) {
+                    prefs.bigWakeModel = bigWake.isChecked
+                    AssistantService.instance?.reloadModel()
+                } else if (noiseChanged) {
+                    AssistantService.instance?.reloadModel()  // restarts the mic with the new setting
+                }
                 prefs.offlineCommands = offline.isChecked
                 dialog.dismiss()
                 ensurePermissionsAndStart()

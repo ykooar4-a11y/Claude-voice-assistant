@@ -9,8 +9,13 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.graphics.drawable.Icon
 import android.media.AudioAttributes
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.media.AudioFormat
 import android.media.AudioRecord
+import android.media.audiofx.AcousticEchoCanceler
+import android.media.audiofx.AutomaticGainControl
+import android.media.audiofx.NoiseSuppressor
 import android.media.MediaRecorder
 import android.media.AudioFocusRequest
 import android.media.AudioManager
@@ -59,11 +64,13 @@ class AssistantService : Service(), TextToSpeech.OnInitListener {
         const val ACTION_TALK = "talk"
         const val ACTION_MUTE = "mute"
         const val ACTION_QUIT = "quit"
-        private const val MODEL = "vosk-model-small-en-us-0.15"
-        private const val MODEL_URL = "https://alphacephei.com/vosk/models/$MODEL.zip"
+        private const val SMALL_MODEL = "vosk-model-small-en-us-0.15"
+        private const val BIG_MODEL = "vosk-model-en-us-0.22-lgraph"
         private const val NOTIF_ID = 7
+        // Words missing from a model's vocabulary are skipped by Vosk, so we list a few sound-alikes too.
         private const val GRAMMAR = "[\"hey claude\", \"okay claude\", \"hi claude\", \"hey cloud\", " +
-            "\"okay cloud\", \"claude\", \"[unk]\"]"
+            "\"okay cloud\", \"hey clyde\", \"hey clod\", \"hey claud\", \"hey clawed\", \"claude\", " +
+            "\"hey\", \"okay\", \"[unk]\"]"
         private val WAKE = Regex("\\b(hey|hay|okay|ok|hi)[\\s,]+(claude|cloud|clod|claud|clyde|clawed)\\b", RegexOption.IGNORE_CASE)
         private val STOP_WORDS = setOf("stop", "never mind", "nevermind", "cancel", "nothing", "forget it",
             "thanks", "thank you", "that's all", "go to sleep")
@@ -75,6 +82,7 @@ class AssistantService : Service(), TextToSpeech.OnInitListener {
     private val worker = Executors.newSingleThreadExecutor()
     private lateinit var prefs: Prefs
     private lateinit var claude: Claude
+    private lateinit var tools: Tools
     private lateinit var audio: AudioManager
     private var tts: TextToSpeech? = null
     private var ttsReady = false
@@ -99,7 +107,8 @@ class AssistantService : Service(), TextToSpeech.OnInitListener {
         instance = this
         prefs = Prefs(this)
         audio = getSystemService(AudioManager::class.java)
-        claude = Claude(prefs, Tools(this, prefs)) { msg -> main.post { info(msg) } }
+        tools = Tools(this, prefs)
+        claude = Claude(prefs, tools) { msg -> main.post { info(msg) } }
         startForegroundNow()
         wakeLock = getSystemService(PowerManager::class.java)
             .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "claude:listening").apply { acquire() }
@@ -123,6 +132,7 @@ class AssistantService : Service(), TextToSpeech.OnInitListener {
 
     override fun onDestroy() {
         main.removeCallbacksAndMessages(null)
+        releaseListenFocus()
         stopVosk()
         recognizer?.destroy()
         recognizer = null
@@ -207,14 +217,19 @@ class AssistantService : Service(), TextToSpeech.OnInitListener {
     // ================================================================ model
 
     private fun loadModel() {
+        val name = if (prefs.bigWakeModel) BIG_MODEL else SMALL_MODEL
+        val size = if (prefs.bigWakeModel) "about 130 MB" else "about 40 MB"
+        setState("loading")
         Thread {
             try {
-                val dir = File(filesDir, MODEL)
+                val dir = File(filesDir, name)
                 val done = File(dir, ".ready")
                 if (!done.exists()) {
-                    main.post { info("Downloading the offline wake-word model (about 40 MB, one time only)...") }
-                    download()
+                    main.post { info("Downloading the offline wake-word model ($size, one time only - Wi-Fi recommended)...") }
+                    download(name)
                     done.createNewFile()
+                    // tidy up the other model so it doesn't waste space
+                    File(filesDir, if (name == BIG_MODEL) SMALL_MODEL else BIG_MODEL).deleteRecursively()
                 }
                 val m = Model(dir.absolutePath)
                 main.post {
@@ -232,8 +247,16 @@ class AssistantService : Service(), TextToSpeech.OnInitListener {
         }.start()
     }
 
-    private fun download() {
-        val conn = URL(MODEL_URL).openConnection() as HttpURLConnection
+    /** Switch wake-word model after the setting changes. */
+    fun reloadModel() = main.post {
+        stopVosk()
+        model?.close()
+        model = null
+        loadModel()
+    }
+
+    private fun download(name: String) {
+        val conn = URL("https://alphacephei.com/vosk/models/$name.zip").openConnection() as HttpURLConnection
         conn.connectTimeout = 20000
         conn.readTimeout = 60000
         ZipInputStream(conn.inputStream.buffered()).use { zip ->
@@ -284,7 +307,11 @@ class AssistantService : Service(), TextToSpeech.OnInitListener {
             val rate = 16000
             val minBuf = AudioRecord.getMinBufferSize(rate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
             val rec = try {
-                AudioRecord(MediaRecorder.AudioSource.VOICE_RECOGNITION, rate, AudioFormat.CHANNEL_IN_MONO,
+                // VOICE_COMMUNICATION turns on the phone's call-quality echo cancelling + noise
+                // suppression, which removes music playing from the phone's own speaker.
+                val source = if (prefs.noiseReduction) MediaRecorder.AudioSource.VOICE_COMMUNICATION
+                             else MediaRecorder.AudioSource.VOICE_RECOGNITION
+                AudioRecord(source, rate, AudioFormat.CHANNEL_IN_MONO,
                     AudioFormat.ENCODING_PCM_16BIT, maxOf(minBuf, 6400))
             } catch (e: SecurityException) {
                 main.post { info("Microphone permission is missing."); setState("error") }
@@ -297,6 +324,12 @@ class AssistantService : Service(), TextToSpeech.OnInitListener {
                     if (wakeThread === this) { wakeThread = null; main.postDelayed({ startWake() }, 4000) }
                 }
                 return
+            }
+            val effects = mutableListOf<android.media.audiofx.AudioEffect>()
+            if (prefs.noiseReduction) {
+                runCatching { if (NoiseSuppressor.isAvailable()) NoiseSuppressor.create(rec.audioSessionId)?.let { it.setEnabled(true); effects.add(it) } }
+                runCatching { if (AcousticEchoCanceler.isAvailable()) AcousticEchoCanceler.create(rec.audioSessionId)?.let { it.setEnabled(true); effects.add(it) } }
+                runCatching { if (AutomaticGainControl.isAvailable()) AutomaticGainControl.create(rec.audioSessionId)?.let { it.setEnabled(true); effects.add(it) } }
             }
             val wakeRec = Recognizer(m, rate.toFloat(), GRAMMAR)
             val buf = ShortArray(1600)
@@ -321,6 +354,9 @@ class AssistantService : Service(), TextToSpeech.OnInitListener {
 
                     if (wakeRec.acceptWaveForm(buf, n)) {
                         val text = parse(wakeRec.result, "text")
+                        if (prefs.debugWake && text.isNotBlank() && text.replace("[unk]", "").isNotBlank()) {
+                            main.post { info("👂 heard: $text") }
+                        }
                         val audio = utter.toByteArray()
                         utter.reset()
                         val hit = WAKE.find(text)
@@ -334,7 +370,7 @@ class AssistantService : Service(), TextToSpeech.OnInitListener {
                     } else if (spottedAt == 0L) {
                         if (WAKE.containsMatchIn(parse(wakeRec.partialResult, "partial"))) {
                             spottedAt = System.currentTimeMillis()
-                            main.post { beep(); setState("listening") }
+                            main.post { beep(); grabListenFocus(followUp = false); setState("listening") }
                         }
                     } else if (System.currentTimeMillis() - spottedAt > 6000) {
                         result = utter.toByteArray()
@@ -346,6 +382,7 @@ class AssistantService : Service(), TextToSpeech.OnInitListener {
                 main.post { info("Mic error: ${e.message}") }
             } finally {
                 runCatching { rec.stop() }
+                effects.forEach { runCatching { it.release() } }
                 rec.release()
                 wakeRec.close()
             }
@@ -363,6 +400,7 @@ class AssistantService : Service(), TextToSpeech.OnInitListener {
         wakeThread = null
         mode = Mode.BUSY
         if (!alreadyBeeped) beep()
+        grabListenFocus(followUp = false)
         val m = model
         if (audio == null || m == null) {
             listenCommand(first = true)
@@ -384,7 +422,27 @@ class AssistantService : Service(), TextToSpeech.OnInitListener {
         }
     }
 
+    private var listenFocus: AudioFocusRequest? = null
+
+    /** Pause (or lower) music etc. while we listen. Follow-up listening only lowers it. */
+    private fun grabListenFocus(followUp: Boolean) {
+        if (prefs.focusMode == "off" || listenFocus != null) return
+        val type = if (prefs.focusMode == "pause" && !followUp) AudioManager.AUDIOFOCUS_GAIN_TRANSIENT
+                   else AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK
+        val req = AudioFocusRequest.Builder(type)
+            .setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_ASSISTANT)
+                .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build())
+            .build()
+        if (audio.requestAudioFocus(req) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED) listenFocus = req
+    }
+
+    private fun releaseListenFocus() {
+        listenFocus?.let { audio.abandonAudioFocusRequest(it) }
+        listenFocus = null
+    }
+
     private fun startWake() {
+        releaseListenFocus()
         stopVosk()
         val m = model ?: return
         if (muted) { mode = Mode.NONE; setState("muted"); return }
@@ -401,7 +459,8 @@ class AssistantService : Service(), TextToSpeech.OnInitListener {
         if (muted) { startWake(); return }
         mode = Mode.COMMAND
         setState("listening")
-        if (prefs.offlineCommands || !SpeechRecognizer.isRecognitionAvailable(this)) voskCommand(first)
+        grabListenFocus(followUp = !first)
+        if (prefs.offlineCommands || !isOnline() || !SpeechRecognizer.isRecognitionAvailable(this)) voskCommand(first)
         else googleCommand(first)
     }
 
@@ -435,6 +494,9 @@ class AssistantService : Service(), TextToSpeech.OnInitListener {
                 "play", "pause", "skip", "next song", "Spotify", "timer", "alarm", "remind me",
                 "volume", "open", "flashlight", "Claude"))
             .putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, packageName)
+            .putExtra(RecognizerIntent.EXTRA_LANGUAGE, prefs.speechLanguage)
+            .putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, prefs.speechLanguage)
+            .putExtra(RecognizerIntent.EXTRA_ONLY_RETURN_LANGUAGE_PREFERENCE, true)
         sr.startListening(i)
     }
 
@@ -494,9 +556,26 @@ class AssistantService : Service(), TextToSpeech.OnInitListener {
 
     private var alternatives: List<String> = emptyList()
 
+    private fun isOnline(): Boolean = runCatching {
+        val cm = getSystemService(ConnectivityManager::class.java)
+        val caps = cm.getNetworkCapabilities(cm.activeNetwork)
+        caps != null && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+    }.getOrDefault(true)
+
+    /** Built-in commands (free, work offline). Tries what was heard, then the alternative hearings. */
+    private fun tryLocal(candidates: List<String>, online: Boolean): String? {
+        if (!prefs.localCommands) return null
+        for (c in candidates) {
+            val r = runCatching { LocalCommands.handle(c, tools, online) }.getOrNull()
+            if (r != null) return r
+        }
+        return null
+    }
+
     private fun answer(text: String, thenListen: Boolean) {
         stopVosk()
         recognizer?.cancel()
+        releaseListenFocus()
         mode = Mode.BUSY
         chat("you", text)
         setState("thinking")
@@ -504,11 +583,17 @@ class AssistantService : Service(), TextToSpeech.OnInitListener {
         alternatives = emptyList()
         val forClaude = if (alts.isEmpty()) text else "$text\n[other possible hearings: ${alts.joinToString(" | ")}]"
         worker.execute {
-            val reply = try {
-                claude.ask(forClaude)
-            } catch (e: Exception) {
-                main.post { info("Claude error: ${e.message}") }
-                "Sorry, I couldn't reach my brain just now."
+            val online = isOnline()
+            val local = tryLocal(listOf(text) + alts, online)
+            val reply = when {
+                local != null -> local
+                !online -> LocalCommands.OFFLINE_REPLY
+                else -> try {
+                    claude.ask(forClaude)
+                } catch (e: Exception) {
+                    main.post { info("Claude error: ${e.message}") }
+                    "Sorry, I couldn't reach my brain just now."
+                }
             }
             main.post {
                 chat("claude", reply)
@@ -609,6 +694,7 @@ class AssistantService : Service(), TextToSpeech.OnInitListener {
         afterSpeak = null
         stopVosk()
         beep()
+        grabListenFocus(followUp = false)
         listenCommand(first = false)
     }
 
@@ -617,6 +703,7 @@ class AssistantService : Service(), TextToSpeech.OnInitListener {
         if (muted) {
             stopVosk()
             recognizer?.cancel()
+            releaseListenFocus()
             mode = Mode.NONE
             setState("muted")
         } else {
@@ -634,11 +721,17 @@ class AssistantService : Service(), TextToSpeech.OnInitListener {
         chat("you", text)
         setState("thinking")
         worker.execute {
-            val reply = try {
-                claude.ask(text, chat = true)
-            } catch (e: Exception) {
-                main.post { info("Claude error: ${e.message}") }
-                "Sorry, I couldn't reach my brain just now."
+            val online = isOnline()
+            val local = tryLocal(listOf(text), online)
+            val reply = when {
+                local != null -> local
+                !online -> LocalCommands.OFFLINE_REPLY
+                else -> try {
+                    claude.ask(text, chat = true)
+                } catch (e: Exception) {
+                    main.post { info("Claude error: ${e.message}") }
+                    "Sorry, I couldn't reach my brain just now."
+                }
             }
             main.post {
                 chat("claude", reply)
